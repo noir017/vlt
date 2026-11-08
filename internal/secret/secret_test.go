@@ -80,11 +80,16 @@ func TestLoadMissingKey(t *testing.T) {
 
 func TestCacheRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "session.json")
-	if err := SaveCache(path, "https://v", "e@x", "tok", time.Hour); err != nil {
+	kdf := &KDF{Type: 0, Iterations: 600000}
+	if err := SaveCache(path, "https://v", "e@x", "tok", time.Hour, kdf); err != nil {
 		t.Fatal(err)
 	}
-	if tok, ok := LoadCache(path, "https://v", "e@x"); !ok || tok != "tok" {
-		t.Fatalf("cache miss: %q %v", tok, ok)
+	c, ok := LoadCache(path, "https://v", "e@x")
+	if !ok || c.Token != "tok" {
+		t.Fatalf("cache miss: %+v %v", c, ok)
+	}
+	if c.KDF == nil || c.KDF.Iterations != 600000 {
+		t.Fatalf("KDF not cached: %+v", c.KDF)
 	}
 	if _, ok := LoadCache(path, "https://other", "e@x"); ok {
 		t.Fatal("cache accepted for another server")
@@ -97,9 +102,23 @@ func TestCacheRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCacheWithoutKDF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	if err := SaveCache(path, "https://v", "e@x", "tok", time.Hour, nil); err != nil {
+		t.Fatal(err)
+	}
+	c, ok := LoadCache(path, "https://v", "e@x")
+	if !ok || c.Token != "tok" {
+		t.Fatalf("cache miss: %+v %v", c, ok)
+	}
+	if c.KDF != nil {
+		t.Fatalf("unexpected KDF: %+v", c.KDF)
+	}
+}
+
 func TestCacheExpires(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.json")
-	if err := SaveCache(path, "https://v", "e@x", "tok", -time.Minute); err != nil {
+	if err := SaveCache(path, "https://v", "e@x", "tok", -time.Minute, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := LoadCache(path, "https://v", "e@x"); ok {

@@ -132,21 +132,48 @@ func openApp(ctx context.Context, path string) (*app, error) {
 	red.Add(cfg.Password)
 
 	cl := vw.New(cfg.Server, cfg.Email, version)
-	if err := cl.Prelogin(ctx); err != nil {
-		return nil, err
-	}
 
 	cache := secret.CachePath()
 	var sync *vw.Sync
 	freshLogin := false
 
-	if token, ok := secret.LoadCache(cache, cfg.Server, cfg.Email); ok {
-		cl.Token = token
+	if c, ok := secret.LoadCache(cache, cfg.Server, cfg.Email); ok {
+		cl.Token = c.Token
+		if c.KDF != nil {
+			cl.KDF = crypt.KDFParams{
+				Type:        c.KDF.Type,
+				Iterations:  c.KDF.Iterations,
+				Memory:      c.KDF.Memory,
+				Parallelism: c.KDF.Parallelism,
+			}
+		}
 		s, err := cl.Sync(ctx)
 		switch {
 		case err == nil:
+			if c.KDF == nil {
+				// Cache written by an older vlt: prelogin once to learn the
+				// KDF parameters needed to unlock the account key.
+				if err := cl.Prelogin(ctx); err != nil {
+					return nil, err
+				}
+			}
 			if err := cl.UnlockWithPassword(s.Profile.Key, cfg.Password); err != nil {
-				return nil, err
+				if c.KDF != nil {
+					// The server may have changed the KDF; refetch and retry.
+					if perr := cl.Prelogin(ctx); perr == nil {
+						err = cl.UnlockWithPassword(s.Profile.Key, cfg.Password)
+					}
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
+			if c.KDF == nil {
+				// Upgrade the entry so the next run skips prelogin too.
+				ttl := time.Until(c.ExpiresAt)
+				if err := secret.SaveCache(cache, cfg.Server, cfg.Email, c.Token, ttl, cacheKDF(cl.KDF)); err != nil {
+					fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache session: %v\n", err)
+				}
 			}
 			sync = s
 		case isAuthError(err):
@@ -158,11 +185,14 @@ func openApp(ctx context.Context, path string) (*app, error) {
 
 	if sync == nil {
 		freshLogin = true
+		if err := cl.Prelogin(ctx); err != nil {
+			return nil, err
+		}
 		ttl, err := cl.Login(ctx, cfg.Password)
 		if err != nil {
 			return nil, err
 		}
-		if err := secret.SaveCache(cache, cfg.Server, cfg.Email, cl.Token, ttl); err != nil {
+		if err := secret.SaveCache(cache, cfg.Server, cfg.Email, cl.Token, ttl, cacheKDF(cl.KDF)); err != nil {
 			fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache session: %v\n", err)
 		}
 		if sync, err = cl.Sync(ctx); err != nil {
@@ -180,6 +210,10 @@ func openApp(ctx context.Context, path string) (*app, error) {
 		return nil, err
 	}
 	return &app{cfg: cfg, cl: cl, vault: vault, red: red, cache: cache, freshLogin: freshLogin}, nil
+}
+
+func cacheKDF(k crypt.KDFParams) *secret.KDF {
+	return &secret.KDF{Type: k.Type, Iterations: k.Iterations, Memory: k.Memory, Parallelism: k.Parallelism}
 }
 
 func (a *app) fail(err error) int {

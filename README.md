@@ -100,8 +100,9 @@ printf '%s' 'JBSWY3DPEHPK3PXP' | vlt set svc/x --totp-stdin
   is no password flag, so nothing sensitive appears in `ps` or shell history.
 - Secret fields are masked in the default output. Printing one to a terminal
   requires `--stdout` or `--reveal`; `--stdout` is the pipe-friendly path.
-- No plaintext cache: the only thing on disk is a short-lived access token
-  (`~/.cache/vlt/session.json`, `0600`, at most 15 minutes). `vlt lock` removes
+- No plaintext cache: the only things on disk are a short-lived access token
+  and the account's KDF parameters (public metadata), in
+  `~/.cache/vlt/session.json` (`0600`, at most 15 minutes). `vlt lock` removes
   it immediately.
 - `vlt run` passes values through the child's environment, never its argv.
   Same-uid processes can still read a process environment; that boundary is the

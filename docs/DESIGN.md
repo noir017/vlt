@@ -45,7 +45,7 @@ vlt lock
 | 终端回显 | 机密字段默认打码；`--field password/totp/notes` 在 TTY 下拒绝，需 `--reveal` |
 | shell 历史 | 文档只给管道用法；工具本身不提示输入明文 |
 | 日志/报错 | 不写日志文件；错误信息对已解析的机密做字符串替换后再输出 |
-| 本地落盘 | 不写明文缓存；会话 token 缓存可选，600 权限、TTL 15 分钟、`vlt lock` 可清 |
+| 本地落盘 | 不写明文缓存；会话 token 与公开的 KDF 参数一起缓存，600 权限、TTL 15 分钟、`vlt lock` 可清 |
 | 子进程 | `run` 走环境变量，不走参数 |
 | 文件权限 | 启动时检查配置文件与所在目录权限，不合规直接退出 |
 
@@ -82,7 +82,7 @@ BW_PASSWORD=...
   - vlt 新建条目默认生成条目密钥；更新无 `key` 的旧条目时把整条 EncString 重加密迁移。组织共享条目的 RSA 包裹（类型 4/7）不支持。
 - 文件夹：`GET /api/folders`，`POST /api/folders` body `{"name": enc}`。
 - TOTP：`login.totp` 可能是 `otpauth://` URI 或裸 base32；按 RFC 6238（SHA1、6 位、30 秒）计算。
-- 限流：登录接口有按 IP 的限流（429）。同一次调用内复用 token；跨调用可用 token 缓存（见上）。
+- 限流：登录与 prelogin 接口有按 IP 的限流（429）。同一次调用内复用 token；跨调用用 token 缓存，KDF 参数随缓存落盘，命中时不再请求 prelogin。
 
 ## 代码结构
 
