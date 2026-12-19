@@ -99,7 +99,7 @@ internal/totp/         RFC 6238
 
 ## 发布
 
-- Go 1.22+，`CGO_ENABLED=0`，纯静态二进制。
+- Go 1.26+，`CGO_ENABLED=0`，纯静态二进制。
 - GitHub Actions：push/PR 跑 gofmt、vet、test、build；打 `v*` 标签跑 GoReleaser 出全平台产物（linux/darwin/windows/freebsd/openbsd/netbsd × amd64/arm64/386/armv6/armv7/mips/mipsle/mips64/mips64le/ppc64le/s390x/riscv64/loong64，按 Go 实际支持矩阵取舍）。
 - 产物：tar.gz / zip、sha256 校验和、CHANGELOG。
 
