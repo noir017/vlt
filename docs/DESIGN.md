@@ -6,7 +6,7 @@
 
 - 不做交互式 TUI、不做浏览器插件、不做多用户组织管理。
 - 不实现 Bitwarden 全协议（attachments、sends、organizations、emergency access 一律不做）。
-- 不做常驻服务、不做本地加密缓存。
+- 不做常驻服务、不做离线读取：本地缓存每次都要向服务端确认版本才用。
 
 ## 使用面
 
@@ -45,7 +45,7 @@ vlt lock
 | 终端回显 | 机密字段默认打码；`--field password/totp/notes` 在 TTY 下拒绝，需 `--reveal` |
 | shell 历史 | 文档只给管道用法；工具本身不提示输入明文 |
 | 日志/报错 | 不写日志文件；错误信息对已解析的机密做字符串替换后再输出 |
-| 本地落盘 | 不写明文缓存；会话 token 与公开的 KDF 参数一起缓存，600 权限、TTL 15 分钟、`vlt lock` 可清 |
+| 本地落盘 | 不写机密明文；会话 token 与公开的 KDF 参数一起缓存，TTL 15 分钟；sync 响应原样缓存，机密仍是密文，但邮箱和 0.5.0 及更早版本写入的 URI 是明文。均为 600 权限，`vlt lock` 可清 |
 | 子进程 | `run` 走环境变量，不走参数 |
 | 文件权限 | 启动时检查配置文件与所在目录权限，不合规直接退出 |
 
@@ -82,6 +82,9 @@ BW_PASSWORD=...
   - vlt 新建条目默认生成条目密钥；更新无 `key` 的旧条目时把整条 EncString 重加密迁移。组织共享条目的 RSA 包裹（类型 4/7）不支持。
 - 文件夹：`GET /api/folders`，`POST /api/folders` body `{"name": enc}`。
 - TOTP：`login.totp` 可能是 `otpauth://` URI 或裸 base32；按 RFC 6238（SHA1、6 位、30 秒）计算。
+- 缓存 sync 响应（`session.vault.json`）：全库有几百 KB，高延迟链路上每条命令重下一遍，光 TCP 慢启动就要好几个 RTT。
+  - 每次先 `GET /api/accounts/revision-date`（毫秒时间戳），与缓存一致才用；查询失败直接报错，不拿旧数据顶替。
+  - 条目和文件夹的增、改、移、删都会更新它（对照 Vaultwarden 1.37.4 源码），但顺序是先更新版本号、再写数据。写到一半时 sync 会拿到旧数据配新版本号，所以版本号距今不足 10 秒（按服务端时钟）时只用不存。
 - 限流：登录与 prelogin 接口有按 IP 的限流（429）。同一次调用内复用 token；跨调用用 token 缓存，KDF 参数随缓存落盘，命中时不再请求 prelogin。
 
 ## 代码结构
@@ -107,5 +110,5 @@ internal/totp/         RFC 6238
 
 - 主密码文件即最高权限；文件 600、目录 700，谁读得到谁就拥有这个库。
 - 服务端默认走 HTTPS；纯 HTTP 只用于可信内网。
-- token 缓存是可选项，默认 15 分钟过期，`vlt lock` 立即清除。
+- token 缓存最长 15 分钟过期；sync 缓存不过期，靠版本号失效。`vlt lock` 两个一起清除。
 - 本工具不防同机同用户的进程——同一 uid 的进程本来就能读配置文件。

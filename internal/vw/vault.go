@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 )
 
 // Profile is the account block of a sync response.
@@ -61,15 +62,57 @@ func (s *Sync) UnmarshalJSON(data []byte) error {
 
 // Sync fetches profile, folders and ciphers in one request.
 func (c *Client) Sync(ctx context.Context) (*Sync, error) {
-	var out Sync
-	if err := c.do(ctx, http.MethodGet, "/api/sync", nil, &out, true); err != nil {
+	raw, err := c.SyncRaw(ctx)
+	if err != nil {
 		return nil, err
+	}
+	return c.DecodeSync(raw)
+}
+
+// SyncRaw is Sync without decoding, for callers that keep the response.
+func (c *Client) SyncRaw(ctx context.Context) (json.RawMessage, error) {
+	var raw json.RawMessage
+	if err := c.do(ctx, http.MethodGet, "/api/sync", nil, &raw, true); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// DecodeSync parses a sync response, fresh or stored.
+func (c *Client) DecodeSync(raw json.RawMessage) (*Sync, error) {
+	var out Sync
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("cannot decode sync response: %w", err)
 	}
 	if out.Profile.ID == "" {
 		return nil, fmt.Errorf("sync returned no profile")
 	}
 	c.UserID = out.Profile.ID
 	return &out, nil
+}
+
+// settleTime is how old a revision must be before a sync response may be
+// stored under it. Vaultwarden bumps the revision before it writes the row, so
+// a sync racing a write can return old data under the new revision.
+const settleTime = 10 * time.Second
+
+// Revision identifies one state of the vault.
+type Revision struct {
+	Stamp   int64 // milliseconds since the epoch, server clock
+	Settled bool  // old enough that the write behind it has finished
+}
+
+// Revision asks the server when the vault last changed.
+func (c *Client) Revision(ctx context.Context) (Revision, error) {
+	var stamp int64
+	if err := c.do(ctx, http.MethodGet, "/api/accounts/revision-date", nil, &stamp, true); err != nil {
+		return Revision{}, err
+	}
+	if stamp <= 0 {
+		return Revision{}, fmt.Errorf("server returned no revision date")
+	}
+	// Both times come from the server, so local clock skew does not matter.
+	return Revision{Stamp: stamp, Settled: c.serverTime.Sub(time.UnixMilli(stamp)) >= settleTime}, nil
 }
 
 // Ciphers lists items only (used after the first sync when only items changed).

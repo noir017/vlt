@@ -121,6 +121,7 @@ type app struct {
 	red        *secret.Redactor
 	cache      string
 	freshLogin bool
+	vaultHit   bool // vault came from disk, confirmed current by the server
 }
 
 func openApp(ctx context.Context, path string) (*app, error) {
@@ -135,7 +136,7 @@ func openApp(ctx context.Context, path string) (*app, error) {
 
 	cache := secret.CachePath()
 	var sync *vw.Sync
-	freshLogin := false
+	freshLogin, vaultHit := false, false
 
 	if c, ok := secret.LoadCache(cache, cfg.Server, cfg.Email); ok {
 		cl.Token = c.Token
@@ -147,7 +148,7 @@ func openApp(ctx context.Context, path string) (*app, error) {
 				Parallelism: c.KDF.Parallelism,
 			}
 		}
-		s, err := cl.Sync(ctx)
+		s, hit, err := loadVault(ctx, cl, cfg, cache)
 		switch {
 		case err == nil:
 			if c.KDF == nil {
@@ -175,7 +176,7 @@ func openApp(ctx context.Context, path string) (*app, error) {
 					fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache session: %v\n", err)
 				}
 			}
-			sync = s
+			sync, vaultHit = s, hit
 		case isAuthError(err):
 			_ = secret.ClearCache(cache)
 		default:
@@ -195,7 +196,7 @@ func openApp(ctx context.Context, path string) (*app, error) {
 		if err := secret.SaveCache(cache, cfg.Server, cfg.Email, cl.Token, ttl, cacheKDF(cl.KDF)); err != nil {
 			fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache session: %v\n", err)
 		}
-		if sync, err = cl.Sync(ctx); err != nil {
+		if sync, vaultHit, err = loadVault(ctx, cl, cfg, cache); err != nil {
 			return nil, err
 		}
 		if cl.Key == nil {
@@ -209,7 +210,37 @@ func openApp(ctx context.Context, path string) (*app, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &app{cfg: cfg, cl: cl, vault: vault, red: red, cache: cache, freshLogin: freshLogin}, nil
+	return &app{cfg: cfg, cl: cl, vault: vault, red: red, cache: cache, freshLogin: freshLogin, vaultHit: vaultHit}, nil
+}
+
+// loadVault returns the current vault and whether it came from disk. The stored
+// copy is used only when the server reports the same revision; if that check
+// fails the call fails, because an unchecked copy could hold a rotated password.
+func loadVault(ctx context.Context, cl *vw.Client, cfg *secret.Config, cache string) (*vw.Sync, bool, error) {
+	rev, err := cl.Revision(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	path := secret.VaultPath(cache)
+	if raw, ok := secret.LoadVault(path, cfg.Server, cfg.Email, rev.Stamp); ok {
+		if s, err := cl.DecodeSync(raw); err == nil {
+			return s, true, nil
+		}
+	}
+	raw, err := cl.SyncRaw(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	s, err := cl.DecodeSync(raw)
+	if err != nil {
+		return nil, false, err
+	}
+	if rev.Settled {
+		if err := secret.SaveVault(path, cfg.Server, cfg.Email, rev.Stamp, raw); err != nil {
+			fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache vault: %v\n", err)
+		}
+	}
+	return s, false, nil
 }
 
 func cacheKDF(k crypt.KDFParams) *secret.KDF {
@@ -1432,6 +1463,11 @@ func cmdDoctor(args []string) int {
 	default:
 		fmt.Printf("cache:  %s (hit)\n", a.cache)
 	}
+	if a.vaultHit {
+		fmt.Printf("vault:  %s (hit)\n", secret.VaultPath(a.cache))
+	} else {
+		fmt.Printf("vault:  downloaded just now\n")
+	}
 	fmt.Printf("items:  %d, folders: %d\n", len(a.vault.Items), len(a.vault.Folders))
 	return exitOK
 }
@@ -1441,10 +1477,11 @@ func cmdLock(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return usageError(err)
 	}
-	if err := secret.ClearCache(secret.CachePath()); err != nil {
+	cache := secret.CachePath()
+	if err := errors.Join(secret.ClearCache(cache), secret.ClearCache(secret.VaultPath(cache))); err != nil {
 		return failPlain(err)
 	}
-	fmt.Println("token cache cleared")
+	fmt.Println("token and vault cache cleared")
 	return exitOK
 }
 

@@ -27,6 +27,8 @@ type Client struct {
 	Key       *crypt.Key
 	KDF       crypt.KDFParams
 	UserAgent string
+
+	serverTime time.Time // Date header of the latest response
 }
 
 // New builds a client for base (e.g. https://vault.example.com).
@@ -192,6 +194,7 @@ func (c *Client) send(req *http.Request, out any) error {
 		return &NetError{Err: err}
 	}
 	defer resp.Body.Close()
+	c.serverTime, _ = http.ParseTime(resp.Header.Get("Date"))
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode >= 300 {
 		return &HTTPError{Status: resp.StatusCode, Message: errorMessage(data)}

@@ -95,6 +95,8 @@ func TestCachedTokenSkipsPrelogin(t *testing.T) {
 		case "/identity/connect/token":
 			atomic.AddInt32(&logins, 1)
 			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "expires_in": 3600, "Key": encUserKey})
+		case "/api/accounts/revision-date":
+			fmt.Fprint(w, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).UnixMilli())
 		case "/api/sync":
 			atomic.AddInt32(&syncs, 1)
 			if r.Header.Get("Authorization") != "Bearer tok" {
@@ -153,8 +155,8 @@ func TestCachedTokenSkipsPrelogin(t *testing.T) {
 	if got := atomic.LoadInt32(&logins); got != 1 {
 		t.Fatalf("logins = %d after cached run, want 1", got)
 	}
-	if got := atomic.LoadInt32(&syncs); got != 2 {
-		t.Fatalf("syncs = %d after cached run, want 2", got)
+	if got := atomic.LoadInt32(&syncs); got != 1 {
+		t.Fatalf("syncs = %d after cached run, want 1", got)
 	}
 
 	// A cache written by an older vlt has no KDF: prelogin once, no login.

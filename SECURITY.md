@@ -30,6 +30,15 @@ It does **not** protect against:
 
 The access token is a bearer credential. It is stored with mode `0600` under
 `$XDG_CACHE_HOME/vlt/session.json`, expires after at most 15 minutes, and is
-scoped to the server and account that created it. `vlt lock` deletes it.
-Set `VLT_CACHE` to a path on an ephemeral filesystem if you do not want it on
-disk at all.
+scoped to the server and account that created it.
+
+## Vault cache
+
+The last sync response is stored next to it as `session.vault.json`, mode
+`0600`. Secrets in it stay encrypted with the account key, which is never
+written to disk. The account email, and URIs written by vlt 0.5.0 or earlier,
+are readable. It does not expire, but it is only used after the server confirms
+that the vault has not changed since.
+
+`vlt lock` deletes both files. Set `VLT_CACHE` to a path on an ephemeral
+filesystem if you do not want them on disk at all.

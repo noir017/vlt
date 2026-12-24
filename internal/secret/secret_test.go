@@ -1,9 +1,12 @@
 package secret
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -123,6 +126,77 @@ func TestCacheExpires(t *testing.T) {
 	}
 	if _, ok := LoadCache(path, "https://v", "e@x"); ok {
 		t.Fatal("expired cache accepted")
+	}
+}
+
+func TestVaultRoundTrip(t *testing.T) {
+	path := VaultPath(filepath.Join(t.TempDir(), "sub", "session.json"))
+	if filepath.Base(path) != "session.vault.json" {
+		t.Fatalf("vault path = %s", path)
+	}
+	body := json.RawMessage(`{"ciphers":[{"name":"2.a|b|c"}]}`)
+	if err := SaveVault(path, "https://v", "e@x", 42, body); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := LoadVault(path, "https://v", "e@x", 42); !ok || string(got) != string(body) {
+		t.Fatalf("vault = %s, %v", got, ok)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("mode = %04o", fi.Mode().Perm())
+		}
+	}
+	for name, ok := range map[string]bool{
+		"revision": second(LoadVault(path, "https://v", "e@x", 43)),
+		"server":   second(LoadVault(path, "https://other", "e@x", 42)),
+		"email":    second(LoadVault(path, "https://v", "other@x", 42)),
+	} {
+		if ok {
+			t.Errorf("vault accepted for another %s", name)
+		}
+	}
+	if err := os.WriteFile(path, []byte(`{"server":"https://v"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := LoadVault(path, "https://v", "e@x", 42); ok {
+		t.Fatal("truncated vault accepted")
+	}
+}
+
+func second(_ json.RawMessage, ok bool) bool { return ok }
+
+func TestConcurrentSaves(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		// Different lengths, so a shared temporary file would end up mangled.
+		token := strings.Repeat("t", 1+i*4096)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				if err := SaveCache(path, "https://v", "e@x", token, time.Hour, nil); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, ok := LoadCache(path, "https://v", "e@x"); !ok {
+					t.Error("read a damaged cache")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	left, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 1 {
+		t.Fatalf("temporary files left behind: %v", left)
 	}
 }
 

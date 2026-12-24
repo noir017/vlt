@@ -33,7 +33,7 @@ BW_PASSWORD=...
 `BW_PASSWORD_FILE` may point at a separate file instead of `BW_PASSWORD`.
 The tool refuses to run if the file is readable by group or others.
 `VLT_CONFIG` overrides the path; `VLT_CACHE` overrides the token cache
-location.
+location, and the vault cache is kept next to it.
 
 ## Use
 
@@ -100,10 +100,14 @@ printf '%s' 'JBSWY3DPEHPK3PXP' | vlt set svc/x --totp-stdin
   is no password flag, so nothing sensitive appears in `ps` or shell history.
 - Secret fields are masked in the default output. Printing one to a terminal
   requires `--stdout` or `--reveal`; `--stdout` is the pipe-friendly path.
-- No plaintext cache: the only things on disk are a short-lived access token
-  and the account's KDF parameters (public metadata), in
-  `~/.cache/vlt/session.json` (`0600`, at most 15 minutes). `vlt lock` removes
-  it immediately.
+- No secret is cached in plaintext. `~/.cache/vlt` holds two `0600` files, both
+  removed by `vlt lock`:
+  - `session.json`: a short-lived access token (at most 15 minutes) and the
+    account's KDF parameters (public metadata).
+  - `session.vault.json`: the last sync response as the server sent it, secrets
+    still encrypted. The account email, and URIs written by vlt 0.5.0 or
+    earlier, are readable in it. Every command asks the server for the current
+    revision first and downloads again if it changed.
 - `vlt run` passes values through the child's environment, never its argv.
   Same-uid processes can still read a process environment; that boundary is the
   operating system's, not the tool's.
