@@ -37,8 +37,8 @@ scoped to the server and account that created it.
 The last sync response is stored next to it as `session.vault.json`, mode
 `0600`. Secrets in it stay encrypted with the account key, which is never
 written to disk. The account email, and URIs written by vlt 0.5.0 or earlier,
-are readable. It does not expire, but it is only used after the server confirms
-that the vault has not changed since.
+are readable. It is only used if the server has confirmed within the last 60
+seconds that it is current; otherwise the server is asked first.
 
 `vlt lock` deletes both files. Set `VLT_CACHE` to a path on an ephemeral
 filesystem if you do not want them on disk at all.

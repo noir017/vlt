@@ -127,7 +127,7 @@ func TestCachedTokenSkipsPrelogin(t *testing.T) {
 	t.Setenv("VLT_CACHE", cachePath)
 
 	// First run: no cache, so one prelogin and one login.
-	a, err := openApp(context.Background(), cfgPath)
+	a, err := openApp(context.Background(), cfgPath, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestCachedTokenSkipsPrelogin(t *testing.T) {
 	}
 
 	// Second run: cache hit, so no identity requests at all.
-	a, err = openApp(context.Background(), cfgPath)
+	a, err = openApp(context.Background(), cfgPath, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestCachedTokenSkipsPrelogin(t *testing.T) {
 	if err := secret.SaveCache(cachePath, srv.URL, email, "tok", time.Hour, nil); err != nil {
 		t.Fatal(err)
 	}
-	a, err = openApp(context.Background(), cfgPath)
+	a, err = openApp(context.Background(), cfgPath, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestCachedTokenSkipsPrelogin(t *testing.T) {
 	}
 
 	// The old entry was upgraded in place, so the next run is quiet again.
-	if _, err = openApp(context.Background(), cfgPath); err != nil {
+	if _, err = openApp(context.Background(), cfgPath, true); err != nil {
 		t.Fatal(err)
 	}
 	if got := atomic.LoadInt32(&prelogins); got != 2 {

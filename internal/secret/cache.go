@@ -2,6 +2,7 @@ package secret
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,7 +75,7 @@ func SaveCache(path, server, email, token string, ttl time.Duration, kdf *KDF) e
 	if err != nil {
 		return err
 	}
-	return writeAtomic(path, data)
+	return writeAtomic(path, data, time.Now())
 }
 
 // ClearCache removes one cache file; a missing file is not an error.
@@ -109,25 +110,58 @@ type vaultCache struct {
 // LoadVault returns the stored sync response if it is for this account and
 // exactly this revision.
 func LoadVault(path, server, email string, revision int64) (json.RawMessage, bool) {
-	if path == "" {
-		return nil, false
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false
-	}
-	var c vaultCache
-	if json.Unmarshal(data, &c) != nil {
-		return nil, false
-	}
-	if c.Server != server || c.Email != email || c.Revision != revision || len(c.Sync) == 0 {
+	c, _, ok := readVault(path, server, email)
+	if !ok || c.Revision != revision {
 		return nil, false
 	}
 	return c.Sync, true
 }
 
-// SaveVault stores a sync response with 0600 permissions.
-func SaveVault(path, server, email string, revision int64, sync json.RawMessage) error {
+// LoadRecentVault returns the stored sync response if the server confirmed it
+// within maxAge and this machine has not written to the vault since.
+func LoadRecentVault(path, server, email string, maxAge time.Duration) (json.RawMessage, bool) {
+	c, checked, ok := readVault(path, server, email)
+	if !ok {
+		return nil, false
+	}
+	// A negative age means the clock was set back; do not trust it.
+	if age := time.Since(checked); age < 0 || age >= maxAge {
+		return nil, false
+	}
+	if fi, err := os.Stat(writeMark(path)); err == nil && !checked.After(fi.ModTime()) {
+		return nil, false
+	}
+	return c.Sync, true
+}
+
+// readVault also returns when the server last confirmed the copy, which is the
+// modification time of the file.
+func readVault(path, server, email string) (*vaultCache, time.Time, bool) {
+	if path == "" {
+		return nil, time.Time{}, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, time.Time{}, false
+	}
+	var c vaultCache
+	if json.NewDecoder(f).Decode(&c) != nil {
+		return nil, time.Time{}, false
+	}
+	if c.Server != server || c.Email != email || len(c.Sync) == 0 {
+		return nil, time.Time{}, false
+	}
+	return &c, fi.ModTime(), true
+}
+
+// SaveVault stores a sync response with 0600 permissions. checked is when the
+// server was asked for the revision.
+func SaveVault(path, server, email string, revision int64, sync json.RawMessage, checked time.Time) error {
 	if path == "" {
 		return nil
 	}
@@ -135,12 +169,37 @@ func SaveVault(path, server, email string, revision int64, sync json.RawMessage)
 	if err != nil {
 		return err
 	}
-	return writeAtomic(path, data)
+	return writeAtomic(path, data, checked)
+}
+
+// ConfirmVault records that the server confirmed the stored copy at checked.
+func ConfirmVault(path string, checked time.Time) error {
+	return os.Chtimes(path, checked, checked)
+}
+
+// MarkVaultWritten makes LoadRecentVault refuse any copy confirmed before now.
+// Deleting the copy would not be enough: a concurrent reader that downloaded
+// the old vault could put it back.
+func MarkVaultWritten(path string) error {
+	if path == "" {
+		return nil
+	}
+	return writeAtomic(writeMark(path), nil, time.Now())
+}
+
+func writeMark(path string) string { return path + ".written" }
+
+// ClearVault removes the stored sync response.
+func ClearVault(path string) error {
+	if path == "" {
+		return nil
+	}
+	return errors.Join(ClearCache(path), ClearCache(writeMark(path)))
 }
 
 // writeAtomic replaces path in one step. The temporary name is unique, so
 // concurrent runs never see or publish each other's half-written file.
-func writeAtomic(path string, data []byte) error {
+func writeAtomic(path string, data []byte, mtime time.Time) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -152,6 +211,9 @@ func writeAtomic(path string, data []byte) error {
 	_, err = f.Write(data)
 	if cerr := f.Close(); err == nil {
 		err = cerr
+	}
+	if err == nil {
+		err = os.Chtimes(f.Name(), mtime, mtime)
 	}
 	if err == nil {
 		err = os.Rename(f.Name(), path)

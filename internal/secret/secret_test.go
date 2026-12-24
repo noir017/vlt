@@ -135,7 +135,7 @@ func TestVaultRoundTrip(t *testing.T) {
 		t.Fatalf("vault path = %s", path)
 	}
 	body := json.RawMessage(`{"ciphers":[{"name":"2.a|b|c"}]}`)
-	if err := SaveVault(path, "https://v", "e@x", 42, body); err != nil {
+	if err := SaveVault(path, "https://v", "e@x", 42, body, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if got, ok := LoadVault(path, "https://v", "e@x", 42); !ok || string(got) != string(body) {
@@ -164,6 +164,42 @@ func TestVaultRoundTrip(t *testing.T) {
 	}
 	if _, ok := LoadVault(path, "https://v", "e@x", 42); ok {
 		t.Fatal("truncated vault accepted")
+	}
+}
+
+// A reader that downloaded the vault before a local write may store its copy
+// after it. That copy must not pass for a recent one.
+func TestWriteMarkOutlivesLateSave(t *testing.T) {
+	path := VaultPath(filepath.Join(t.TempDir(), "session.json"))
+	recent := func() bool { return second(LoadRecentVault(path, "https://v", "e@x", time.Minute)) }
+	save := func(checked time.Time) {
+		t.Helper()
+		if err := SaveVault(path, "https://v", "e@x", 42, json.RawMessage(`{}`), checked); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := time.Now().Add(-time.Second)
+	save(before)
+	if !recent() {
+		t.Fatal("recent vault refused")
+	}
+	if err := MarkVaultWritten(path); err != nil {
+		t.Fatal(err)
+	}
+	save(before)
+	if recent() {
+		t.Fatal("copy from before the write accepted")
+	}
+	time.Sleep(20 * time.Millisecond)
+	save(time.Now())
+	if !recent() {
+		t.Fatal("copy from after the write refused")
+	}
+	if err := ClearVault(path); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := os.ReadDir(filepath.Dir(path)); len(left) != 0 {
+		t.Fatalf("files left after clear: %v", left)
 	}
 }
 

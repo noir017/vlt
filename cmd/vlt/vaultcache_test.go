@@ -15,6 +15,7 @@ import (
 
 	"github.com/noir017/vlt/internal/crypt"
 	"github.com/noir017/vlt/internal/secret"
+	"github.com/noir017/vlt/internal/store"
 )
 
 // fakeVault serves one account holding one item whose password can change.
@@ -26,17 +27,20 @@ type fakeVault struct {
 
 	mu       sync.Mutex
 	token    string
+	name     string
 	password string
+	deleted  bool
 	revision time.Time
 	revFails bool
 	logins   int
+	revs     int
 	syncs    int
 }
 
 func newFakeVault(t *testing.T) (*fakeVault, string) {
 	t.Helper()
 	const password = "master-password"
-	f := &fakeVault{t: t, email: "agent@example.com", token: "tok-1", password: "old",
+	f := &fakeVault{t: t, email: "agent@example.com", token: "tok-1", name: "svc/x", password: "old",
 		revision: time.Now().Add(-time.Hour)}
 	master, err := crypt.DeriveMaster(password, f.email, crypt.KDFParams{Iterations: 1000})
 	if err != nil {
@@ -80,6 +84,7 @@ func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/api/accounts/revision-date":
+		f.revs++
 		if f.revFails {
 			http.Error(w, "boom", http.StatusInternalServerError)
 			return
@@ -87,12 +92,18 @@ func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, f.revision.UnixMilli())
 	case "/api/sync":
 		f.syncs++
+		item := map[string]any{"id": "c1", "type": 1, "name": f.encrypt(f.name),
+			"login": map[string]any{"password": f.encrypt(f.password)}}
+		if f.deleted {
+			item["deletedDate"] = "2026-01-01T00:00:00Z"
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"profile": map[string]any{"id": "uid", "email": f.email, "key": f.enc},
 			"folders": []any{},
-			"ciphers": []any{map[string]any{"id": "c1", "type": 1, "name": f.encrypt("svc/x"),
-				"login": map[string]any{"password": f.encrypt(f.password)}}},
+			"ciphers": []any{item},
 		})
+	case "/api/ciphers/c1/delete":
+		f.deleted, f.revision = true, time.Now()
 	default:
 		http.NotFound(w, r)
 	}
@@ -115,7 +126,7 @@ func (f *fakeVault) set(change func()) {
 // check opens the vault and compares the password and the running sync count.
 func (f *fakeVault) check(cfgPath, password string, hit bool, syncs int) {
 	f.t.Helper()
-	a, err := openApp(context.Background(), cfgPath)
+	a, err := openApp(context.Background(), cfgPath, true)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -154,7 +165,7 @@ func TestVaultCacheNotUsedWithoutRevision(t *testing.T) {
 	f.check(cfg, "old", false, 1)
 
 	f.set(func() { f.revFails = true })
-	if _, err := openApp(context.Background(), cfg); err == nil {
+	if _, err := openApp(context.Background(), cfg, true); err == nil {
 		t.Fatal("unchecked vault copy was served")
 	}
 }
@@ -190,5 +201,87 @@ func TestLockRemovesBothCaches(t *testing.T) {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s survived lock: %v", p, err)
 		}
+	}
+}
+
+// read opens the vault the way get does and returns the password.
+func (f *fakeVault) read(cfgPath string, fresh bool) (string, *app) {
+	f.t.Helper()
+	a, err := openApp(context.Background(), cfgPath, fresh)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	it, err := a.vault.Find("svc/x")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return it.Password, a
+}
+
+func TestRecentVaultSkipsServer(t *testing.T) {
+	f, cfg := newFakeVault(t)
+	f.read(cfg, false)
+	f.set(func() { f.password, f.revision = "new", f.revision.Add(time.Minute) })
+
+	pw, a := f.read(cfg, false)
+	if pw != "old" || !a.unchecked || f.revs != 1 {
+		t.Fatalf("password %q unchecked %v revision requests %d, want old true 1", pw, a.unchecked, f.revs)
+	}
+	if pw, a = f.read(cfg, true); pw != "new" || a.unchecked || f.revs != 2 {
+		t.Fatalf("--fresh: password %q unchecked %v revision requests %d, want new false 2", pw, a.unchecked, f.revs)
+	}
+}
+
+func TestRecentVaultExpires(t *testing.T) {
+	for name, age := range map[string]time.Duration{"old": vaultMaxAge, "from the future": -time.Hour} {
+		t.Run(name, func(t *testing.T) {
+			f, cfg := newFakeVault(t)
+			f.read(cfg, false)
+			if err := secret.ConfirmVault(secret.VaultPath(secret.CachePath()), time.Now().Add(-age)); err != nil {
+				t.Fatal(err)
+			}
+			if _, a := f.read(cfg, false); a.unchecked || !a.vaultHit || f.revs != 2 {
+				t.Fatalf("unchecked %v hit %v revision requests %d, want false true 2", a.unchecked, a.vaultHit, f.revs)
+			}
+			// That check counts as a confirmation for the next run.
+			if _, a := f.read(cfg, false); !a.unchecked || f.revs != 2 {
+				t.Fatalf("unchecked %v revision requests %d, want true 2", a.unchecked, f.revs)
+			}
+		})
+	}
+}
+
+func TestLocalWriteIsSeenAtOnce(t *testing.T) {
+	f, cfg := newFakeVault(t)
+	f.read(cfg, false)
+	if code := cmdRemove([]string{"svc/x", "--yes", "--config", cfg}); code != exitOK {
+		t.Fatalf("rm exit = %d", code)
+	}
+	a, err := openApp(context.Background(), cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.vault.Find("svc/x"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("removed item still served: %v", err)
+	}
+}
+
+func TestMissIsCheckedWithServer(t *testing.T) {
+	f, cfg := newFakeVault(t)
+	f.read(cfg, false)
+	f.set(func() { f.name, f.revision = "svc/created-elsewhere", f.revision.Add(time.Minute) })
+
+	a, err := openApp(context.Background(), cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]error{"svc/created-elsewhere": nil, "svc/nowhere": store.ErrNotFound} {
+		_, err := a.find(context.Background(), func(v *store.Vault) (*store.Item, error) { return v.Find(name) })
+		if !errors.Is(err, want) {
+			t.Errorf("find %s = %v, want %v", name, err, want)
+		}
+	}
+	if f.revs != 2 {
+		t.Fatalf("revision requests = %d, want 2", f.revs)
 	}
 }

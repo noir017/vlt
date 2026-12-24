@@ -6,7 +6,7 @@
 
 - 不做交互式 TUI、不做浏览器插件、不做多用户组织管理。
 - 不实现 Bitwarden 全协议（attachments、sends、organizations、emergency access 一律不做）。
-- 不做常驻服务、不做离线读取：本地缓存每次都要向服务端确认版本才用。
+- 不做常驻服务、不做离线读取：本地缓存超过 60 秒没向服务端确认过就不能直接用。
 
 ## 使用面
 
@@ -83,8 +83,12 @@ BW_PASSWORD=...
 - 文件夹：`GET /api/folders`，`POST /api/folders` body `{"name": enc}`。
 - TOTP：`login.totp` 可能是 `otpauth://` URI 或裸 base32；按 RFC 6238（SHA1、6 位、30 秒）计算。
 - 缓存 sync 响应（`session.vault.json`）：全库有几百 KB，高延迟链路上每条命令重下一遍，光 TCP 慢启动就要好几个 RTT。
-  - 每次先 `GET /api/accounts/revision-date`（毫秒时间戳），与缓存一致才用；查询失败直接报错，不拿旧数据顶替。
+  - 先 `GET /api/accounts/revision-date`（毫秒时间戳），与缓存一致才用；查询失败直接报错，不拿旧数据顶替。
+  - 60 秒内确认过的，`get`/`ls`/`find`/`trash`/`run` 直接用，不再询问；`--fresh` 强制询问。代价是别处的改动最多晚 60 秒看到。`get`/`run` 找不到条目时会询问一次再下结论。
+  - 写命令一律先询问：更新是整条写回，拿旧条目改会覆盖别处的改动。写请求发出后留一个 `.written` 标记，早于它确认的缓存都要重新询问。不用删缓存的办法，因为并发的读进程可能把旧内容又存回来。
+  - 确认时间就是缓存文件的 mtime。
   - 条目和文件夹的增、改、移、删都会更新它（对照 Vaultwarden 1.37.4 源码），但顺序是先更新版本号、再写数据。写到一半时 sync 会拿到旧数据配新版本号，所以版本号距今不足 10 秒（按服务端时钟）时只用不存。
+- 主密钥推导（60 万次 PBKDF2，约 0.15 秒）是本地耗时的大头，与 revision-date 请求并行。推导结果不落盘：它和密文放在一起就等于明文库。
 - 限流：登录与 prelogin 接口有按 IP 的限流（429）。同一次调用内复用 token；跨调用用 token 缓存，KDF 参数随缓存落盘，命中时不再请求 prelogin。
 
 ## 代码结构

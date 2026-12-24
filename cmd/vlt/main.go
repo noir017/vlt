@@ -106,6 +106,9 @@ func usage(w io.Writer) {
   vlt doctor
   vlt lock
 
+get, ls, find, trash and run may use a local copy the server confirmed less
+than 60 seconds ago; --fresh makes them ask again.
+
 Secrets are read from stdin, a file, or --generate, never from the command
 line. Secret fields are masked unless --reveal is given, and are refused when
 stdout is a terminal.
@@ -121,102 +124,163 @@ type app struct {
 	red        *secret.Redactor
 	cache      string
 	freshLogin bool
-	vaultHit   bool // vault came from disk, confirmed current by the server
+	vaultHit   bool // vault came from disk
+	unchecked  bool // and this run did not ask the server whether it is current
 }
 
-func openApp(ctx context.Context, path string) (*app, error) {
+// vaultMaxAge is how long a copy confirmed by the server is used without
+// asking again. It bounds how late a change made elsewhere is noticed.
+const vaultMaxAge = 60 * time.Second
+
+// openApp loads the vault. fresh always asks the server whether the local copy
+// is current. Commands that write must set it: they send back whole items, so
+// starting from an old one would undo changes made elsewhere.
+func openApp(ctx context.Context, path string, fresh bool) (*app, error) {
 	cfg, err := secret.Load(path)
 	if err != nil {
 		return nil, err
 	}
-	red := &secret.Redactor{}
-	red.Add(cfg.Password)
-
-	cl := vw.New(cfg.Server, cfg.Email, version)
-
-	cache := secret.CachePath()
-	var sync *vw.Sync
-	freshLogin, vaultHit := false, false
-
-	if c, ok := secret.LoadCache(cache, cfg.Server, cfg.Email); ok {
-		cl.Token = c.Token
-		if c.KDF != nil {
-			cl.KDF = crypt.KDFParams{
-				Type:        c.KDF.Type,
-				Iterations:  c.KDF.Iterations,
-				Memory:      c.KDF.Memory,
-				Parallelism: c.KDF.Parallelism,
-			}
-		}
-		s, hit, err := loadVault(ctx, cl, cfg, cache)
-		switch {
-		case err == nil:
-			if c.KDF == nil {
-				// Cache written by an older vlt: prelogin once to learn the
-				// KDF parameters needed to unlock the account key.
-				if err := cl.Prelogin(ctx); err != nil {
-					return nil, err
-				}
-			}
-			if err := cl.UnlockWithPassword(s.Profile.Key, cfg.Password); err != nil {
-				if c.KDF != nil {
-					// The server may have changed the KDF; refetch and retry.
-					if perr := cl.Prelogin(ctx); perr == nil {
-						err = cl.UnlockWithPassword(s.Profile.Key, cfg.Password)
-					}
-				}
-				if err != nil {
-					return nil, err
-				}
-			}
-			if c.KDF == nil {
-				// Upgrade the entry so the next run skips prelogin too.
-				ttl := time.Until(c.ExpiresAt)
-				if err := secret.SaveCache(cache, cfg.Server, cfg.Email, c.Token, ttl, cacheKDF(cl.KDF)); err != nil {
-					fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache session: %v\n", err)
-				}
-			}
-			sync, vaultHit = s, hit
-		case isAuthError(err):
-			_ = secret.ClearCache(cache)
-		default:
-			return nil, err
+	a := &app{
+		cfg:   cfg,
+		cl:    vw.New(cfg.Server, cfg.Email, version),
+		red:   &secret.Redactor{},
+		cache: secret.CachePath(),
+	}
+	a.red.Add(cfg.Password)
+	a.cl.AfterWrite = func() {
+		if err := secret.MarkVaultWritten(secret.VaultPath(a.cache)); err != nil {
+			fmt.Fprintf(os.Stderr, "vlt: warning: cannot expire the cached vault, reads may be up to %s old: %v\n", vaultMaxAge, err)
 		}
 	}
 
-	if sync == nil {
-		freshLogin = true
-		if err := cl.Prelogin(ctx); err != nil {
-			return nil, err
-		}
-		ttl, err := cl.Login(ctx, cfg.Password)
-		if err != nil {
-			return nil, err
-		}
-		if err := secret.SaveCache(cache, cfg.Server, cfg.Email, cl.Token, ttl, cacheKDF(cl.KDF)); err != nil {
-			fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache session: %v\n", err)
-		}
-		if sync, vaultHit, err = loadVault(ctx, cl, cfg, cache); err != nil {
-			return nil, err
-		}
-		if cl.Key == nil {
-			if err := cl.UnlockWithPassword(sync.Profile.Key, cfg.Password); err != nil {
-				return nil, err
-			}
-		}
+	sync, err := a.resume(ctx, fresh)
+	if err == nil && sync == nil {
+		sync, err = a.login(ctx)
 	}
-
-	vault, err := store.New(sync, cl.Key)
 	if err != nil {
 		return nil, err
 	}
-	return &app{cfg: cfg, cl: cl, vault: vault, red: red, cache: cache, freshLogin: freshLogin, vaultHit: vaultHit}, nil
+	if a.vault, err = store.New(sync, a.cl.Key); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// resume opens the vault with the cached session. It returns nil without an
+// error when there is none, or the server no longer accepts it.
+func (a *app) resume(ctx context.Context, fresh bool) (*vw.Sync, error) {
+	cfg, cl := a.cfg, a.cl
+	c, ok := secret.LoadCache(a.cache, cfg.Server, cfg.Email)
+	if !ok {
+		return nil, nil
+	}
+	cl.Token = c.Token
+	if c.KDF != nil {
+		cl.KDF = crypt.KDFParams{
+			Type:        c.KDF.Type,
+			Iterations:  c.KDF.Iterations,
+			Memory:      c.KDF.Memory,
+			Parallelism: c.KDF.Parallelism,
+		}
+		cl.WarmMaster(cfg.Password)
+		if !fresh {
+			if s := recentVault(cl, cfg, a.cache); s != nil {
+				a.vaultHit, a.unchecked = true, true
+				return s, nil
+			}
+		}
+	}
+
+	s, hit, err := loadVault(ctx, cl, cfg, a.cache)
+	if isAuthError(err) {
+		_ = secret.ClearCache(a.cache)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.KDF == nil {
+		// Cache written by an older vlt: prelogin once to learn the KDF
+		// parameters needed to unlock the account key.
+		if err := cl.Prelogin(ctx); err != nil {
+			return nil, err
+		}
+	}
+	err = cl.UnlockWithPassword(s.Profile.Key, cfg.Password)
+	if err != nil && c.KDF != nil {
+		// The server may have changed the KDF; refetch and retry.
+		if perr := cl.Prelogin(ctx); perr == nil {
+			err = cl.UnlockWithPassword(s.Profile.Key, cfg.Password)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.KDF == nil {
+		// Upgrade the entry so the next run skips prelogin too.
+		a.saveSession(time.Until(c.ExpiresAt))
+	}
+	a.vaultHit = hit
+	return s, nil
+}
+
+// login opens the vault with the master password.
+func (a *app) login(ctx context.Context) (*vw.Sync, error) {
+	a.freshLogin = true
+	if err := a.cl.Prelogin(ctx); err != nil {
+		return nil, err
+	}
+	ttl, err := a.cl.Login(ctx, a.cfg.Password)
+	if err != nil {
+		return nil, err
+	}
+	a.saveSession(ttl)
+	s, hit, err := loadVault(ctx, a.cl, a.cfg, a.cache)
+	a.vaultHit = hit
+	return s, err
+}
+
+func (a *app) saveSession(ttl time.Duration) {
+	if err := secret.SaveCache(a.cache, a.cfg.Server, a.cfg.Email, a.cl.Token, ttl, cacheKDF(a.cl.KDF)); err != nil {
+		fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache session: %v\n", err)
+	}
+}
+
+// recentVault returns the local copy, unlocked, if the server confirmed it a
+// moment ago. It returns nil when the server has to be asked.
+func recentVault(cl *vw.Client, cfg *secret.Config, cache string) *vw.Sync {
+	raw, ok := secret.LoadRecentVault(secret.VaultPath(cache), cfg.Server, cfg.Email, vaultMaxAge)
+	if !ok {
+		return nil
+	}
+	s, err := cl.DecodeSync(raw)
+	if err != nil || cl.UnlockWithPassword(s.Profile.Key, cfg.Password) != nil {
+		return nil
+	}
+	return s
+}
+
+// find looks an item up. A miss in an unchecked copy is looked up again after
+// asking the server: the item may have just been created elsewhere.
+func (a *app) find(ctx context.Context, lookup func(*store.Vault) (*store.Item, error)) (*store.Item, error) {
+	it, err := lookup(a.vault)
+	if a.unchecked && errors.Is(err, store.ErrNotFound) {
+		b, err := openApp(ctx, a.cfg.Path, true)
+		if err != nil {
+			return nil, err
+		}
+		b.red = a.red
+		*a = *b
+		return lookup(a.vault)
+	}
+	return it, err
 }
 
 // loadVault returns the current vault and whether it came from disk. The stored
 // copy is used only when the server reports the same revision; if that check
 // fails the call fails, because an unchecked copy could hold a rotated password.
 func loadVault(ctx context.Context, cl *vw.Client, cfg *secret.Config, cache string) (*vw.Sync, bool, error) {
+	checked := time.Now()
 	rev, err := cl.Revision(ctx)
 	if err != nil {
 		return nil, false, err
@@ -224,6 +288,8 @@ func loadVault(ctx context.Context, cl *vw.Client, cfg *secret.Config, cache str
 	path := secret.VaultPath(cache)
 	if raw, ok := secret.LoadVault(path, cfg.Server, cfg.Email, rev.Stamp); ok {
 		if s, err := cl.DecodeSync(raw); err == nil {
+			// Failing to record this only costs the next run a round trip.
+			_ = secret.ConfirmVault(path, checked)
 			return s, true, nil
 		}
 	}
@@ -236,7 +302,7 @@ func loadVault(ctx context.Context, cl *vw.Client, cfg *secret.Config, cache str
 		return nil, false, err
 	}
 	if rev.Settled {
-		if err := secret.SaveVault(path, cfg.Server, cfg.Email, rev.Stamp, raw); err != nil {
+		if err := secret.SaveVault(path, cfg.Server, cfg.Email, rev.Stamp, raw, checked); err != nil {
 			fmt.Fprintf(os.Stderr, "vlt: warning: cannot cache vault: %v\n", err)
 		}
 	}
@@ -314,6 +380,7 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 func cmdGet(args []string) int {
 	fs := newFlags("get")
 	cfgPath := configFlag(fs)
+	fresh := freshFlag(fs)
 	id := fs.String("id", "", "look the item up by id instead of name")
 	trash := fs.Bool("trash", false, "look in the trash")
 	field := fs.String("field", "", "field to print: name, username, password, totp, uri, notes")
@@ -335,24 +402,22 @@ func cmdGet(args []string) int {
 		name = pos[0]
 	}
 
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, *fresh)
 	if err != nil {
 		return failPlain(err)
 	}
-	var item *store.Item
-	if *id != "" {
-		if *trash {
-			item, err = a.vault.FindTrashedByID(*id)
-		} else {
-			item, err = a.vault.FindByID(*id)
+	item, err := a.find(context.Background(), func(v *store.Vault) (*store.Item, error) {
+		switch {
+		case *id != "" && *trash:
+			return v.FindTrashedByID(*id)
+		case *id != "":
+			return v.FindByID(*id)
+		case *trash:
+			return v.FindTrashed(name)
+		default:
+			return v.Find(name)
 		}
-	} else {
-		if *trash {
-			item, err = a.vault.FindTrashed(name)
-		} else {
-			item, err = a.vault.Find(name)
-		}
-	}
+	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) && !*trash {
 			if _, terr := a.vault.FindTrashed(name); terr == nil {
@@ -527,7 +592,7 @@ func cmdSet(args []string) int {
 		return usageError(errors.New("--note-stdin needs a pipe; stdin is a terminal"))
 	}
 
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, true)
 	if err != nil {
 		return failPlain(err)
 	}
@@ -950,6 +1015,7 @@ func ensureFolder(ctx context.Context, a *app, name string) (string, error) {
 func listImpl(args []string, requireQuery bool) int {
 	fs := newFlags("ls")
 	cfgPath := configFlag(fs)
+	fresh := freshFlag(fs)
 	asJSON := fs.Bool("json", false, "JSON output")
 	folder := fs.String("folder", "", "only items in this folder")
 	folders := fs.Bool("folders", false, "list folders instead of items")
@@ -964,7 +1030,7 @@ func listImpl(args []string, requireQuery bool) int {
 		return usageError(errors.New("find needs a query"))
 	}
 
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, *fresh)
 	if err != nil {
 		return failPlain(err)
 	}
@@ -1083,7 +1149,7 @@ func cmdRemove(args []string) int {
 		}
 	}
 
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, true)
 	if err != nil {
 		return failPlain(err)
 	}
@@ -1195,7 +1261,7 @@ func cmdMove(args []string) int {
 		return usageError(errors.New("new name must not be empty"))
 	}
 
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, true)
 	if err != nil {
 		return failPlain(err)
 	}
@@ -1290,7 +1356,7 @@ func cmdRestore(args []string) int {
 	if *id == "" && len(pos) == 0 {
 		return usageError(errors.New("restore needs at least one item name, or --id"))
 	}
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, true)
 	if err != nil {
 		return failPlain(err)
 	}
@@ -1322,11 +1388,12 @@ func cmdRestore(args []string) int {
 func cmdTrash(args []string) int {
 	fs := newFlags("trash")
 	cfgPath := configFlag(fs)
+	fresh := freshFlag(fs)
 	asJSON := fs.Bool("json", false, "JSON output")
 	if err := fs.Parse(args); err != nil {
 		return usageError(err)
 	}
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, *fresh)
 	if err != nil {
 		return failPlain(err)
 	}
@@ -1375,6 +1442,7 @@ func matches(it *store.Item, query string) bool {
 func cmdRun(args []string) int {
 	fs := newFlags("run")
 	cfgPath := configFlag(fs)
+	fresh := freshFlag(fs)
 	var envs stringList
 	fs.Var(&envs, "env", "KEY=<name>.<field> (repeatable)")
 	cmdArgs, err := parseArgs(fs, args)
@@ -1384,7 +1452,7 @@ func cmdRun(args []string) int {
 	if len(cmdArgs) == 0 {
 		return usageError(errors.New("run needs a command after --"))
 	}
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, *fresh)
 	if err != nil {
 		return failPlain(err)
 	}
@@ -1398,7 +1466,7 @@ func cmdRun(args []string) int {
 		if !ok {
 			return usageError(fmt.Errorf("invalid --env %q; want KEY=<name>.<field>", spec))
 		}
-		item, err := a.vault.Find(name)
+		item, err := a.find(context.Background(), func(v *store.Vault) (*store.Item, error) { return v.Find(name) })
 		if err != nil {
 			return a.fail(err)
 		}
@@ -1445,7 +1513,7 @@ func cmdDoctor(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return usageError(err)
 	}
-	a, err := openApp(context.Background(), *cfgPath)
+	a, err := openApp(context.Background(), *cfgPath, true)
 	if err != nil {
 		return failPlain(err)
 	}
@@ -1478,7 +1546,7 @@ func cmdLock(args []string) int {
 		return usageError(err)
 	}
 	cache := secret.CachePath()
-	if err := errors.Join(secret.ClearCache(cache), secret.ClearCache(secret.VaultPath(cache))); err != nil {
+	if err := errors.Join(secret.ClearCache(cache), secret.ClearVault(secret.VaultPath(cache))); err != nil {
 		return failPlain(err)
 	}
 	fmt.Println("token and vault cache cleared")
@@ -1486,6 +1554,10 @@ func cmdLock(args []string) int {
 }
 
 // ---------------------------------------------------------------- helpers
+
+func freshFlag(fs *flag.FlagSet) *bool {
+	return fs.Bool("fresh", false, "ask the server for changes even if the local copy was just confirmed")
+}
 
 func configFlag(fs *flag.FlagSet) *string {
 	return fs.String("config", "", "configuration file (default: ~/.secrets/vlt.env)")

@@ -81,6 +81,12 @@ vlt lock
 `vlt set` is an upsert: an existing name is updated, a missing one is created.
 New items automatically infer their folder from the name prefix (`api/foo` -> folder `api`), or no folder if without prefix, unless `--folder` says otherwise.
 
+Reading commands (`get`, `ls`, `find`, `trash`, `run`) reuse the local copy
+without asking the server if it was confirmed less than 60 seconds ago, so a
+change made on another machine can take that long to show up. `--fresh` asks
+right away. Changes made on the same machine are seen at once, and commands that
+write always ask first.
+
 Long values (recovery codes, private keys) go in notes:
 
 ```sh
@@ -106,8 +112,8 @@ printf '%s' 'JBSWY3DPEHPK3PXP' | vlt set svc/x --totp-stdin
     account's KDF parameters (public metadata).
   - `session.vault.json`: the last sync response as the server sent it, secrets
     still encrypted. The account email, and URIs written by vlt 0.5.0 or
-    earlier, are readable in it. Every command asks the server for the current
-    revision first and downloads again if it changed.
+    earlier, are readable in it. It is downloaded again when the server
+    reports a new revision.
 - `vlt run` passes values through the child's environment, never its argv.
   Same-uid processes can still read a process environment; that boundary is the
   operating system's, not the tool's.

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/noir017/vlt/internal/crypt"
@@ -28,7 +29,20 @@ type Client struct {
 	KDF       crypt.KDFParams
 	UserAgent string
 
+	// AfterWrite, if set, runs after every request that may have changed the
+	// vault, whether or not it succeeded.
+	AfterWrite func()
+
 	serverTime time.Time // Date header of the latest response
+
+	masterMu  sync.Mutex
+	masterFor masterInput
+	masterKey []byte
+}
+
+type masterInput struct {
+	password string
+	kdf      crypt.KDFParams
 }
 
 // New builds a client for base (e.g. https://vault.example.com).
@@ -70,10 +84,32 @@ type tokenResponse struct {
 	Key         string `json:"Key"`
 }
 
+// WarmMaster starts deriving the master key with the current KDF parameters, so
+// that it is ready, or nearly so, when a concurrent request returns.
+func (c *Client) WarmMaster(password string) {
+	in := masterInput{password, c.KDF}
+	go func() { _, _ = c.deriveMaster(in) }()
+}
+
+// deriveMaster derives the master key, which is slow by design, once per input.
+func (c *Client) deriveMaster(in masterInput) ([]byte, error) {
+	c.masterMu.Lock()
+	defer c.masterMu.Unlock()
+	if c.masterKey != nil && c.masterFor == in {
+		return c.masterKey, nil
+	}
+	key, err := crypt.DeriveMaster(in.password, c.Email, in.kdf)
+	if err != nil {
+		return nil, err
+	}
+	c.masterFor, c.masterKey = in, key
+	return key, nil
+}
+
 // Login exchanges the master password for an access token and stores the
 // decrypted user key. It returns the token lifetime.
 func (c *Client) Login(ctx context.Context, password string) (time.Duration, error) {
-	master, err := crypt.DeriveMaster(password, c.Email, c.KDF)
+	master, err := c.deriveMaster(masterInput{password, c.KDF})
 	if err != nil {
 		return 0, err
 	}
@@ -143,7 +179,7 @@ func (c *Client) Unlock(encUserKey string, masterKey []byte) error {
 
 // UnlockWithPassword derives the master key and decrypts the user key.
 func (c *Client) UnlockWithPassword(encUserKey, password string) error {
-	master, err := crypt.DeriveMaster(password, c.Email, c.KDF)
+	master, err := c.deriveMaster(masterInput{password, c.KDF})
 	if err != nil {
 		return err
 	}
@@ -184,6 +220,9 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any, aut
 	req.Header.Set("User-Agent", c.UserAgent)
 	if auth && c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
+	}
+	if auth && method != http.MethodGet && c.AfterWrite != nil {
+		defer c.AfterWrite()
 	}
 	return c.send(req, out)
 }
